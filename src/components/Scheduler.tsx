@@ -1,5 +1,5 @@
 ﻿import React, { useState, useEffect, useMemo } from 'react';
-import { AlertCircle, Calendar, Globe, Clock, Tag, Trash2, Edit2, Power, MessageSquare, Zap, ChevronDown, ChevronRight } from 'lucide-react';
+import { AlertCircle, Calendar, Globe, Clock, Tag, Trash2, Edit2, Power, MessageSquare, Zap, ChevronDown, ChevronRight, RotateCcw } from 'lucide-react';
 import { scheduleService } from '../services/scheduleService';
 import { supabaseSchedulerService } from '../services/supabaseSchedulerService';
 import { supabase } from '../services/supabaseClient';
@@ -89,6 +89,7 @@ export const Scheduler: React.FC = () => {
   const [lastExecutionMap, setLastExecutionMap] = useState<Record<string, string | null>>({});
   const [executionHistory, setExecutionHistory] = useState<ExecutionHistoryRow[]>([]);
   const [selectedFailedHistoryIds, setSelectedFailedHistoryIds] = useState<string[]>([]);
+  const [retryingHistoryIds, setRetryingHistoryIds] = useState<string[]>([]);
   const [isDeletingFailedHistory, setIsDeletingFailedHistory] = useState(false);
   const [loading, setLoading] = useState(false);
   const [editingSchedule, setEditingSchedule] = useState<ScheduleSetting | null>(null);
@@ -683,6 +684,29 @@ export const Scheduler: React.FC = () => {
     } catch (error: any) {
       console.error('Failed to reset used keywords:', error);
       toast.error(`キーワード消化の解除に失敗しました: ${error.message || 'Unknown error'}`);
+    }
+  };
+
+  const handleRetryFailedExecution = async (history: ExecutionHistoryRow) => {
+    if (!history.schedule_id) return;
+    const target = history.keyword_used || history.article_title || '';
+    if (!confirm(`「${target}」の記事をもう一度生成しますか？\n(同じキーワード・タイトルで作り直し、この失敗履歴は新しい実行に置き換わります)`)) return;
+
+    setRetryingHistoryIds((prev) => [...prev, history.id]);
+    const loadingToast = toast.loading('再生成を開始しています...');
+    try {
+      await supabaseSchedulerService.retryFailedExecution(history.schedule_id, history.id);
+      toast.success('再生成を開始しました。生成には数分かかることがあります。結果は実行履歴に反映されます。', { id: loadingToast });
+      [5000, 30000, 90000].forEach((delayMs) => {
+        setTimeout(() => {
+          void Promise.all([loadSchedules(), loadExecutionHistory()]);
+        }, delayMs);
+      });
+    } catch (error: any) {
+      console.error('Failed to retry execution:', error);
+      toast.error(`再生成を開始できませんでした: ${error.message || 'Unknown error'}`, { id: loadingToast });
+    } finally {
+      setRetryingHistoryIds((prev) => prev.filter((id) => id !== history.id));
     }
   };
 
@@ -1675,15 +1699,28 @@ export const Scheduler: React.FC = () => {
                       : summarizeExecutionError(history.error_message)}
                   </div>
 
-                  {isExecutionLockFailure && history.schedule_id && (
-                    <div className="mt-3 flex justify-end">
-                      <button
-                        type="button"
-                        onClick={() => void handleClearExecutionState(history.schedule_id!)}
-                        className="inline-flex items-center justify-center rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800 hover:bg-amber-100"
-                      >
-                        ロックを解除
-                      </button>
+                  {!isRunning && history.schedule_id && (isExecutionLockFailure || history.keyword_used) && (
+                    <div className="mt-3 flex justify-end gap-2">
+                      {isExecutionLockFailure && (
+                        <button
+                          type="button"
+                          onClick={() => void handleClearExecutionState(history.schedule_id!)}
+                          className="inline-flex items-center justify-center rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800 hover:bg-amber-100"
+                        >
+                          ロックを解除
+                        </button>
+                      )}
+                      {history.keyword_used && (
+                        <button
+                          type="button"
+                          onClick={() => void handleRetryFailedExecution(history)}
+                          disabled={retryingHistoryIds.includes(history.id)}
+                          className="inline-flex items-center justify-center gap-1 rounded-lg border border-blue-200 bg-white px-3 py-2 text-xs font-medium text-blue-700 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          {retryingHistoryIds.includes(history.id) ? '開始中...' : 'この記事を再生成'}
+                        </button>
+                      )}
                     </div>
                   )}
 

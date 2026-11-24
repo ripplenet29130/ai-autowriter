@@ -535,6 +535,11 @@ class SupabaseSchedulerService {
     return this.callSchedulerFunction({ forceExecute, scheduleId });
   }
 
+  // 失敗した実行を、同じキーワード・タイトルでもう一度生成する
+  async retryFailedExecution(scheduleId: string, historyId: string): Promise<any> {
+    return this.callSchedulerFunction({ forceExecute: true, scheduleId, retryHistoryId: historyId });
+  }
+
   async clearScheduleExecutionState(scheduleId: string): Promise<any> {
     return this.callSchedulerFunction({ action: 'clear_execution_state', scheduleId });
   }

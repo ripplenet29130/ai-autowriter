@@ -84,6 +84,9 @@ import { publishToWordPress, publishViaXmlRpc, getTermIdBySlugOrName, getCategor
 import { generateSchedulerArticleSectioned, generateSchedulerArticleSinglePass, formatOutlineForSinglePass, validateGeneratedArticleCompleteness, REVIEW_THINKING_BUDGET } from './_generation.ts';
 import { sendChatworkNotifications, notifyScheduleExecutionFailure, notifyScheduleAutoPaused } from './_notifications.ts';
 
+// 失敗した実行をやり直す時の対象（元の実行履歴と、その時のキーワード）
+type RetryTarget = { historyId: string; keyword: string };
+
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') {
     return new Response(null, { status: 200, headers: corsHeaders });
@@ -115,6 +118,36 @@ Deno.serve(async (req: Request) => {
         JSON.stringify({ success: false, error: authorization.message }),
         { status: authorization.status, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
+    }
+
+    // 失敗した実行の再生成：その実行と同じキーワード・タイトルでもう一度作る
+    let retryTarget: RetryTarget | null = null;
+    if (params.retryHistoryId) {
+      if (!forceExecute || !targetScheduleId) {
+        return new Response(
+          JSON.stringify({ success: false, error: '再生成にはスケジュールの指定が必要です。' }),
+          { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+      const { data: failedHistory, error: failedHistoryError } = await supabase
+        .from('execution_history')
+        .select('id, schedule_id, status, keyword_used')
+        .eq('id', String(params.retryHistoryId))
+        .maybeSingle();
+      const failedKeyword = String(failedHistory?.keyword_used || '').trim();
+      if (
+        failedHistoryError ||
+        !failedHistory ||
+        failedHistory.schedule_id !== targetScheduleId ||
+        failedHistory.status !== 'failed' ||
+        !failedKeyword
+      ) {
+        return new Response(
+          JSON.stringify({ success: false, error: '再生成できる失敗履歴が見つかりません。' }),
+          { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+      retryTarget = { historyId: failedHistory.id, keyword: failedKeyword };
     }
 
     if (params.action === 'clear_execution_state' && targetScheduleId) {
@@ -536,7 +569,8 @@ Deno.serve(async (req: Request) => {
               accountAiConfigs.find((config) =>
                 String(config.provider || '').toLowerCase() === 'gemini' && String(config.api_key || '').trim()
               )?.api_key || null,
-              runInfo
+              runInfo,
+              retryTarget
             );
             stats.executed += 1;
             executedWpConfigIds.add(wpConfig.id);
@@ -647,7 +681,8 @@ async function executeSchedule(
   schedulerStartTime: number,
   triggerType: 'manual' | 'automatic' = 'automatic',
   geminiApiKeyFallback: string | null = null,
-  runInfo: ScheduleRunInfo = {}
+  runInfo: ScheduleRunInfo = {},
+  retryTarget: RetryTarget | null = null
 ) {
   // 1. 鬨ｾ蠅難ｽｻ阮吶・驛｢譎｢・ｽ・｢驛｢譎｢・ｽ・ｼ驛｢譎擾ｽｳ・ｨ遶頑･｢謳上・・ｺ驍ｵ・ｺ繝ｻ・･驍ｵ・ｺ郢晢ｽｻ遯ｶ・ｻ驛｢・ｧ繝ｻ・ｿ驛｢譎｢・ｽ・ｼ驛｢・ｧ繝ｻ・ｲ驛｢譏ｴ繝ｻ郢晢ｽｨ郢晢ｽｻ陋ｹ・ｻ邵ｺ蜀暦ｽｹ譎｢・ｽ・ｼ驛｢譎｢・ｽ・ｯ驛｢譎｢・ｽ・ｼ驛｢譎擾ｽｳ・ｨ遶擾ｽｪ驍ｵ・ｺ雋・･繝ｻ驛｢・ｧ繝ｻ・ｿ驛｢・ｧ繝ｻ・､驛｢譎冗樟・取亢繝ｻ陝ｲ・ｨ繝ｻ螳夲ｽｱ雜｣・ｽ・ｺ髯橸ｽｳ郢晢ｽｻ
   let keyword = '';
@@ -660,7 +695,23 @@ async function executeSchedule(
   );
   console.log(`Generation Mode: ${mode}`);
 
-  if (shouldUseTitleSet && schedule.title_set_id) {
+  if (retryTarget) {
+    // 再生成：失敗した実行と同じキーワードを使う。タイトルセットの中のタイトルなら、そのタイトルで固定する
+    keyword = retryTarget.keyword;
+    if (schedule.title_set_id) {
+      let titleSetQuery = supabase
+        .from('title_sets')
+        .select('titles')
+        .eq('id', schedule.title_set_id);
+      if (schedule.user_id) titleSetQuery = titleSetQuery.eq('user_id', schedule.user_id);
+      const { data: titleSet } = await titleSetQuery.maybeSingle();
+      const titles: string[] = Array.isArray(titleSet?.titles) ? titleSet.titles : [];
+      if (titles.some((title) => String(title).trim() === keyword)) {
+        fixedTitle = keyword;
+      }
+    }
+    console.log(`Retrying failed execution ${retryTarget.historyId}: keyword=${keyword}, fixedTitle=${fixedTitle ?? '-'}`);
+  } else if (shouldUseTitleSet && schedule.title_set_id) {
     // 驛｢・ｧ繝ｻ・ｿ驛｢・ｧ繝ｻ・､驛｢譎冗樟・取刮・ｹ・ｧ繝ｻ・ｻ驛｢譏ｴ繝ｻ郢晢ｽｨ驍ｵ・ｺ闕ｵ譎｢・ｽ閾･・ｹ・ｧ繝ｻ・ｿ驛｢・ｧ繝ｻ・､驛｢譎冗樟・取刮・ｹ・ｧ髮区ｧｫ蠕宣辧霈斐・
     let titleSetQuery = supabase
       .from('title_sets')
@@ -737,6 +788,18 @@ async function executeSchedule(
   runInfo.title = fixedTitle || '';
   runInfo.keyword = keyword;
   runInfo.historyId = progressHistoryId;
+
+  // 再生成を始めたら、元の失敗履歴は新しい実行に置き換える（同じ失敗が履歴に残り続けないように）
+  if (retryTarget && progressHistoryId) {
+    const { error: deleteRetriedError } = await supabase
+      .from('execution_history')
+      .delete()
+      .eq('id', retryTarget.historyId)
+      .eq('status', 'failed');
+    if (deleteRetriedError) {
+      console.warn(`Failed to remove retried execution history ${retryTarget.historyId}:`, deleteRetriedError);
+    }
+  }
 
   // 1.5驛｢譎丞ｹｲ・取ｺｽ・ｹ譎｢・ｽ・ｳ驛｢譎丞ｹｲ郢晢ｽｨ驛｢・ｧ繝ｻ・ｻ驛｢譏ｴ繝ｻ郢晢ｽｨ驍ｵ・ｺ繝ｻ・ｮ髯ｷ・ｿ鬮｢ﾂ繝ｻ・ｾ隴会ｽｦ繝ｻ・ｼ陋ｹ・ｻ遶包｣ｰ驛｢・ｧ陟募ｾ後・郢晢ｽｻ郢晢ｽｻ
   let customInstructions = '';
