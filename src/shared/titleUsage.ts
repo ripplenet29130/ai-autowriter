@@ -45,15 +45,17 @@ export function summarizeTitleUsage(rows: TitleHistoryRow[]): {
   return { used, failures };
 }
 
-/** 次に使うタイトルを返す。未使用がなければ null。失敗したことのあるタイトルは後回しにする。 */
+/**
+ * 次に使うタイトルを返す。未使用がなければ null。
+ * リストの上から順に、空いている（未使用の）タイトルを選ぶ。
+ * 一度失敗して飛ばされたタイトルも、後ろのタイトルより先に再挑戦する。
+ */
 export function pickNextTitle(allTitles: string[], rows: TitleHistoryRow[]): string | null {
-  const { used, failures } = summarizeTitleUsage(rows);
-  const candidates = (allTitles || [])
+  const { used } = summarizeTitleUsage(rows);
+  const next = (allTitles || [])
     .map(normalizeTitle)
-    .filter((title) => title && !used.has(title))
-    .map((title, index) => ({ title, index, failures: failures.get(title) || 0 }))
-    .sort((a, b) => a.failures - b.failures || a.index - b.index);
-  return candidates[0]?.title ?? null;
+    .find((title) => title && !used.has(title));
+  return next ?? null;
 }
 
 /** 実行履歴から使用済みタイトルを取得するときの select 句 */
