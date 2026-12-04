@@ -937,6 +937,13 @@ export const Scheduler: React.FC = () => {
     () => executionHistory.filter((history) => history.status === 'failed'),
     [executionHistory]
   );
+  // 記事はできたが ChatWork に届かなかった通知
+  const notificationFailures = useMemo(
+    () => executionHistory
+      .filter((history) => (history.cost_breakdown?.notification_errors || []).length > 0)
+      .slice(0, 5),
+    [executionHistory]
+  );
   const visibleExecutionHistory = useMemo(
     () => executionHistory.filter((history) => ['failed', 'running'].includes(String(history.status || ''))),
     [executionHistory]
@@ -1615,6 +1622,25 @@ export const Scheduler: React.FC = () => {
             </button>
           )}
         </div>
+
+        {notificationFailures.length > 0 && (
+          <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-800">
+            <div className="font-semibold">ChatWork に届かなかった通知があります</div>
+            <ul className="mt-2 space-y-2">
+              {notificationFailures.map((history) => (
+                <li key={history.id} className="break-words">
+                  <div>
+                    {history.executed_at ? new Date(history.executed_at).toLocaleString('ja-JP') : ''}{' '}
+                    {history.article_title || history.keyword_used || 'タイトル未記録'}
+                  </div>
+                  {(history.cost_breakdown.notification_errors as string[]).map((message, index) => (
+                    <div key={index} className="text-xs">・{message}</div>
+                  ))}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
 
         {visibleExecutionHistory.length === 0 ? (
           <div className="text-sm text-gray-500 py-4">進行中の実行や直近の失敗履歴はありません</div>

@@ -32,7 +32,12 @@ import { externalCallersForStep, geminiModelsForStep } from './_roleCallers.ts';
 import { GenerationRun } from '../scheduler-executor/_run.ts';
 import { publishToWordPress } from '../scheduler-executor/_wordpress.ts';
 import { extractExcerpt, inferLengthCategory } from '../scheduler-executor/_content-format.ts';
-import { sendChatworkNotifications } from '../scheduler-executor/_notifications.ts';
+import {
+  resolveInternalRooms,
+  resolveReportNotifyMode,
+  sendChatworkNotifications,
+  sendScheduledReviewRequest,
+} from '../scheduler-executor/_notifications.ts';
 import { validateGeneratedArticleCompleteness } from '../scheduler-executor/_generation.ts';
 import type { AIConfig, WordPressConfig } from '../scheduler-executor/_shared.ts';
 import {
@@ -160,10 +165,15 @@ async function loadWordPressConfig(supabase: any, id: string | null): Promise<Wo
   return (data as WordPressConfig) || null;
 }
 
-async function loadChatwork(supabase: any, job: any, schedule: any | null): Promise<{ token: string | null; rooms: string }> {
+async function loadChatwork(supabase: any, job: any, schedule: any | null): Promise<{
+  token: string | null;
+  reportRooms: string;
+  failureRooms: string;
+  reportMode: 'off' | 'anomaly' | 'every';
+}> {
   const settings = new Map<string, string>();
   const readSettings = async (match: Record<string, string> | null) => {
-    let query = supabase.from('app_settings').select('key, value').in('key', ['chatwork_api_token', 'chatwork_room_id', 'fact_check_alert_chatwork_room_id']);
+    let query = supabase.from('app_settings').select('key, value').in('key', ['chatwork_api_token', 'chatwork_room_id', 'fact_check_alert_chatwork_room_id', 'fact_check_notify_mode']);
     query = match ? query.match(match) : query.is('user_id', null);
     const { data } = await query;
     for (const row of data || []) if (row.value && !settings.has(row.key)) settings.set(row.key, String(row.value));
@@ -171,14 +181,11 @@ async function loadChatwork(supabase: any, job: any, schedule: any | null): Prom
   if (job.user_id) await readSettings({ user_id: job.user_id });
   if (job.account_id) await readSettings({ account_id: job.account_id });
   await readSettings(null);
-  const rooms = String(
-    schedule?.fact_check_alert_chatwork_room_id
-    || schedule?.chatwork_room_id
-    || settings.get('fact_check_alert_chatwork_room_id')
-    || settings.get('chatwork_room_id')
-    || '',
-  ).trim();
-  return { token: settings.get('chatwork_api_token') || null, rooms };
+  return {
+    token: settings.get('chatwork_api_token') || null,
+    ...resolveInternalRooms(settings, schedule),
+    reportMode: resolveReportNotifyMode(settings.get('fact_check_notify_mode'), schedule),
+  };
 }
 
 // --- ジョブの保存 ---
@@ -225,6 +232,18 @@ async function handleStepFailure(supabase: any, job: any, step: StepName, error:
   }).eq('id', job.id).neq('status', 'cancelled');
 }
 
+// 届かなかった通知を実行履歴に残す（記事の成否は変えない）
+async function recordNotificationErrors(supabase: any, job: any, errors: string[]): Promise<void> {
+  if (errors.length === 0) return;
+  console.warn('[article-pipeline] notification failed:', errors.join(' / '));
+  if (!job.execution_history_id) return;
+  const { data } = await supabase.from('execution_history').select('cost_breakdown').eq('id', job.execution_history_id).maybeSingle();
+  const { error } = await supabase.from('execution_history')
+    .update({ cost_breakdown: { ...(data?.cost_breakdown || {}), notification_errors: errors } })
+    .eq('id', job.execution_history_id);
+  if (error) console.warn('[article-pipeline] failed to record notification errors:', error.message);
+}
+
 async function reportJobFailure(supabase: any, job: any, reason: string): Promise<void> {
   const schedule = job.schedule_id
     ? (await supabase.from('schedule_settings').select('*').eq('id', job.schedule_id).maybeSingle()).data
@@ -236,15 +255,16 @@ async function reportJobFailure(supabase: any, job: any, reason: string): Promis
     }).eq('id', job.execution_history_id);
   }
   const chatwork = await loadChatwork(supabase, job, schedule);
-  if (chatwork.token && chatwork.rooms) {
+  if (chatwork.token && chatwork.failureRooms) {
     const template = [
       '記事作成（新方式）が失敗しました',
       'キーワード: {keyword}',
       `理由: ${reason}`,
       `ジョブ: ${job.id}`,
     ].join('\n');
-    await sendChatworkNotifications(chatwork.token, chatwork.rooms, template, job.title || '', '', job.keyword, '失敗')
-      .catch((error) => console.warn('[article-pipeline] failure notification failed:', errorText(error)));
+    const errors = await sendChatworkNotifications(chatwork.token, chatwork.failureRooms, template, job.title || '', '', job.keyword, '失敗')
+      .catch((error) => [errorText(error)]);
+    await recordNotificationErrors(supabase, job, errors.map((message) => `失敗通知: ${message}`));
   }
 }
 
@@ -323,7 +343,7 @@ async function finalizeJob(supabase: any, job: any, state: JobState, settings: J
 
   // 記事一覧にも残す（今の自動投稿と同じ articles テーブル）
   const chars = countGeneratedChars(finalContent);
-  const { error: articleError } = await supabase.from('articles').insert({
+  const { data: article, error: articleError } = await supabase.from('articles').insert({
     account_id: job.account_id || wpConfig?.account_id || null,
     user_id: job.user_id || wpConfig?.user_id || null,
     title,
@@ -342,7 +362,7 @@ async function finalizeJob(supabase: any, job: any, state: JobState, settings: J
     reading_time: Math.max(1, Math.round(chars / 500)),
     word_count: chars,
     trend_data: {},
-  });
+  }).select('id').single();
   if (articleError) console.warn('[article-pipeline] failed to save article snapshot:', articleError.message);
 
   const cost = job.cost || {};
@@ -403,7 +423,45 @@ async function finalizeJob(supabase: any, job: any, state: JobState, settings: J
     ? (await supabase.from('schedule_settings').select('*').eq('id', job.schedule_id).maybeSingle()).data
     : null;
   const chatwork = await loadChatwork(supabase, job, schedule);
-  if (chatwork.token && chatwork.rooms) {
+  const notificationErrors: string[] = [];
+
+  // 1) 担当者へのレビュー依頼（スケジュールごとの通知先）。投稿に失敗した記事は依頼しない
+  if (schedule && postId) {
+    if (article?.id) {
+      notificationErrors.push(...await sendScheduledReviewRequest({
+        schedule,
+        supabase,
+        articleId: String(article.id),
+        title,
+        keyword: job.keyword,
+        apiToken: chatwork.token,
+      }));
+    } else if (schedule.chatwork_notify_on_review && schedule.chatwork_room_id) {
+      notificationErrors.push(`レビュー通知: 記事を保存できなかったため送れませんでした（${articleError?.message || '不明なエラー'}）`);
+    }
+  }
+
+  // 2) 投稿の失敗（社内向けの失敗通知先）
+  if (publishError && chatwork.token && chatwork.failureRooms) {
+    const errors = await sendChatworkNotifications(
+      chatwork.token,
+      chatwork.failureRooms,
+      ['記事は作成しましたが、WordPress への投稿に失敗しました', 'タイトル: {title}', 'キーワード: {keyword}', `理由: ${publishError}`].join('\n'),
+      title,
+      '',
+      job.keyword,
+      '失敗',
+    ).catch((error) => [errorText(error)]);
+    notificationErrors.push(...errors.map((message) => `失敗通知: ${message}`));
+  }
+
+  // 3) 詳細レポート（社内向け。ファクトチェック設定の通知先と通知モードに従う）
+  const hasAnomaly = draftReasons.length > 0 || warnings.length > 0;
+  const shouldReport = chatwork.reportMode === 'every' || (chatwork.reportMode === 'anomaly' && hasAnomaly);
+  // 人が確かめる主張（直しきれなかった誤り・軽微な指摘・確認できなかったもの）
+  const remainingClaims = results.filter((r) => r.verdict !== 'correct');
+  const verdictLabels: Record<string, string> = { incorrect: '誤り', partially_correct: '一部誤り', unverified: '確認できず' };
+  if (shouldReport && chatwork.token && chatwork.reportRooms) {
     const critique = state.critique;
     const lines = [
       '記事作成（新方式）の結果',
@@ -429,21 +487,27 @@ async function finalizeJob(supabase: any, job: any, state: JobState, settings: J
       state.factCheck
         ? `ファクトチェック: ${state.factCheck.itemsChecked}件確認（検索${state.factCheck.searchedClaims}件）・重大な指摘${critical}件・軽微${countMinorIssues(results)}件・確認できず${unverified}件・自動修正${state.factCheck.autoFixApplied ? 'あり' : 'なし'}`
         : 'ファクトチェック: 未実行',
+      ...(remainingClaims.length ? ['要確認の主張:'] : []),
+      ...remainingClaims.slice(0, 5).map((r) =>
+        `・[${verdictLabels[r.verdict] || r.verdict}] ${r.claim.slice(0, 100)}${r.correctInfo ? ` → ${r.correctInfo.slice(0, 100)}` : ''}`),
+      remainingClaims.length > 5 ? `ほか ${remainingClaims.length - 5} 件` : '',
       draftReasons.length ? `下書きの理由: ${draftReasons.join(' / ')}` : '',
       warnings.length ? `注意: ${warnings.join(' / ')}` : '',
       publishError ? `投稿エラー: ${publishError}` : '',
       `推定費用: 約${Math.max(1, Number(cost.total_jpy || 0))}円（有料キー換算）`,
     ].filter((line) => line !== '');
-    await sendChatworkNotifications(
+    const errors = await sendChatworkNotifications(
       chatwork.token,
-      chatwork.rooms,
+      chatwork.reportRooms,
       lines.join('\n'),
       title,
       postUrl || '(投稿URLなし)',
       job.keyword,
       postStatus === 'publish' ? '公開' : '下書き',
-    ).catch((error) => console.warn('[article-pipeline] notification failed:', errorText(error)));
+    ).catch((error) => [errorText(error)]);
+    notificationErrors.push(...errors.map((message) => `詳細レポート: ${message}`));
   }
+  await recordNotificationErrors(supabase, job, notificationErrors);
 
   return {
     content: finalContent,

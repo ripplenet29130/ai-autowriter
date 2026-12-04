@@ -82,7 +82,7 @@ import { conductCompetitorResearch, conductCompetitorResearchWithFallback, condu
 import { formatContentForWordPress, normalizeGeneratedContentForPublishing, extractExcerpt, inferLengthCategory, countNonSummaryHeadings, findHeadingOnlySections, summarizeFactCheckContentChanges } from './_content-format.ts';
 import { publishToWordPress, publishViaXmlRpc, getTermIdBySlugOrName, getCategoryIdBySlugOrName, getTaxonomyCandidatesForPostType, resolveTermAssignmentForPostType, isPermissionRelatedWpError } from './_wordpress.ts';
 import { generateSchedulerArticleSectioned, generateSchedulerArticleSinglePass, formatOutlineForSinglePass, validateGeneratedArticleCompleteness, REVIEW_THINKING_BUDGET } from './_generation.ts';
-import { sendChatworkNotifications, notifyScheduleExecutionFailure, notifyScheduleAutoPaused } from './_notifications.ts';
+import { sendChatworkNotifications, sendScheduledReviewRequest, notifyScheduleExecutionFailure, notifyScheduleAutoPaused } from './_notifications.ts';
 
 // 失敗した実行をやり直す時の対象（元の実行履歴と、その時のキーワード）
 type RetryTarget = { historyId: string; keyword: string };
@@ -1813,15 +1813,17 @@ async function executeSchedule(
     publishedAt: publishedAtIso,
   });
 
+  // 届かなかった通知（実行履歴に残して画面に出す）
+  const notificationErrors: string[] = [];
   if (articleSnapshotId) {
-    await sendScheduledReviewRequest({
+    notificationErrors.push(...await sendScheduledReviewRequest({
       schedule,
       supabase,
       articleId: articleSnapshotId,
       title: articleTitle,
       keyword,
       apiToken: chatworkApiToken,
-    });
+    }));
   }
 
   // 品質まわりの実行結果（通知と実行履歴に使う）
@@ -1891,7 +1893,8 @@ async function executeSchedule(
   const rawNotifyOnAnomaly = (schedule as any).fact_check_notify_on_anomaly ?? true;
   const factCheckNotifyOnEveryRun = rawNotifyEveryRun;
   const factCheckNotifyOnAnomaly = rawNotifyEveryRun ? false : rawNotifyOnAnomaly;
-  const factCheckAlertRoomIds = String((schedule as any).fact_check_alert_chatwork_room_id || schedule.chatwork_room_id || '').trim();
+  // 詳細レポートは社内向け。担当者用のレビュー通知先（chatwork_room_id）には送らない
+  const factCheckAlertRoomIds = String((schedule as any).fact_check_alert_chatwork_room_id || schedule.chatwork_failure_room_id || '').trim();
   if (
     shouldRunFactCheck &&
     factCheckAlertRoomIds &&
@@ -1918,7 +1921,7 @@ async function executeSchedule(
 軽微な指摘: ${factCheckMinorIssues}件
 確認できなかった主張: ${factCheckUnverified}件${factCheckChangeBlock}${qualityBlock ? `\n${qualityBlock}` : ''}`;
 
-        await sendChatworkNotifications(
+        notificationErrors.push(...(await sendChatworkNotifications(
           chatworkApiToken,
           factCheckAlertRoomIds,
           summaryTemplate,
@@ -1926,7 +1929,7 @@ async function executeSchedule(
           alertUrl,
           keyword,
           postStatusLabel
-        );
+        )).map((message) => `詳細レポート: ${message}`));
       } catch (summaryError) {
         console.error('Fact-check summary notification failed:', summaryError);
       }
@@ -1945,7 +1948,7 @@ async function executeSchedule(
 警告内容:
 ${factCheckAlerts.map((item, index) => `${index + 1}. ${item}`).join('\n')}${factCheckChangeBlock}${qualityBlock ? `\n${qualityBlock}` : ''}`;
 
-        await sendChatworkNotifications(
+        notificationErrors.push(...(await sendChatworkNotifications(
           chatworkApiToken,
           factCheckAlertRoomIds,
           alertTemplate,
@@ -1953,7 +1956,7 @@ ${factCheckAlerts.map((item, index) => `${index + 1}. ${item}`).join('\n')}${fac
           alertUrl,
           keyword,
           postStatusLabel
-        );
+        )).map((message) => `詳細レポート: ${message}`));
       } catch (alertError) {
         console.error('Fact-check alert notification failed:', alertError);
         // 鬨ｾ螟り｡崎棔・ｱ隰ｨ蜉ｱ繝ｻ陷茨ｽｨ闖ｴ轣假ｽ､・ｱ隰ｨ蜉ｱ竊鍋ｸｺ蜉ｱ竊醍ｸｺ繝ｻ
@@ -1973,6 +1976,7 @@ ${factCheckAlerts.map((item, index) => `${index + 1}. ${item}`).join('\n')}${fac
   });
   (costBreakdown as any).trigger_type = triggerType;
   (costBreakdown as any).quality = qualityReport;
+  if (notificationErrors.length > 0) (costBreakdown as any).notification_errors = notificationErrors;
   (costBreakdown as any).generation_debug = buildGenerationDebug({
     outline,
     title: articleTitle,
@@ -2173,86 +2177,6 @@ async function saveGeneratedArticleSnapshot(
   }
   return articleId;
 }
-
-async function sendScheduledReviewRequest(params: {
-  schedule: Schedule;
-  supabase: any;
-  articleId: string;
-  title: string;
-  keyword: string;
-  apiToken: string | null;
-}): Promise<void> {
-  const { schedule, supabase, articleId, title, keyword, apiToken } = params;
-  const roomIds = String(schedule.chatwork_room_id || '').trim();
-  if (!schedule.chatwork_notify_on_review || !roomIds || !apiToken) return;
-
-  const appUrl = Deno.env.get('APP_URL') || Deno.env.get('PUBLIC_APP_URL');
-  if (!appUrl) {
-    console.warn('ChatWork review notification skipped: APP_URL is not configured.');
-    return;
-  }
-
-  try {
-    const token = Array.from(crypto.getRandomValues(new Uint8Array(32))).map((byte) => byte.toString(16).padStart(2, '0')).join('');
-    const tokenHash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token)))).map((byte) => byte.toString(16).padStart(2, '0')).join('');
-    // Zero or an omitted value means the review link has no expiry.
-    const requestedDays = Number(schedule.chatwork_review_expires_days ?? 0);
-    const expiresDays = Number.isFinite(requestedDays) ? Math.min(365, Math.max(0, Math.trunc(requestedDays))) : 0;
-    const { error } = await supabase.from('article_review_links').insert({
-      article_id: articleId,
-      token_hash: tokenHash,
-      permission: ['view', 'comment', 'edit'].includes(String(schedule.chatwork_review_permission)) ? schedule.chatwork_review_permission : 'edit',
-      expires_at: expiresDays === 0 ? null : new Date(Date.now() + expiresDays * 24 * 60 * 60 * 1000).toISOString(),
-    });
-    if (error) throw error;
-
-    const recipients = Array.isArray(schedule.chatwork_recipients) ? schedule.chatwork_recipients : [];
-    const toLines = recipients
-      .filter((recipient: any) => String(recipient?.accountId || '').trim())
-      .map((recipient: any) => { const name = String(recipient.name || '担当者').trim(); return `[To:${String(recipient.accountId).trim()}]${name.endsWith('さん') ? name : `${name}さん`}`; })
-      .join('\n');
-    const reviewUrl = `${appUrl.replace(/\/$/, '')}/review/${token}`;
-    // 通知には、スケジュールで指定した入力だけを載せる。
-    // タイトルセットだけで生成する場合、内部的にはタイトルを keyword としても
-    // 扱うため、その値を「キーワード」として通知しないようにする。
-    const hasConfiguredTitle = Boolean(schedule.title_set_id);
-    const hasConfiguredKeyword = String(schedule.keyword || '')
-      .split(',')
-      .some((item) => item.trim());
-    const configuredInputLines = [
-      hasConfiguredTitle ? 'タイトル: {title}' : '',
-      hasConfiguredKeyword ? 'キーワード: {keyword}' : '',
-    ].filter(Boolean).join('\n');
-    const defaultTemplate = `{recipients}
-
-いつもお世話になっております。
-
-以下の記事を作成しましたので、ご確認をお願いいたします。
-
-■ タイトル
-{title}
-
-■ 確認用リンク
-{url}
-
-リンク有効期限: {expires_days}
-
-恐れ入りますが、本通知から7日以内にご確認・ご返信をお願いいたします。
-期日までにご返信がない場合は、内容をご承認いただいたものとして公開いたします。
-
-公開後も、気になる箇所や修正のご希望がございましたら対応可能です。
-お手数をおかけしますが、よろしくお願いいたします。`;
-    const template = String(schedule.chatwork_message_template || defaultTemplate)
-      .replace(/{recipients}/g, toLines)
-      .replace(/{input}/g, configuredInputLines)
-      .replace(/{expires_days}日/g, expiresDays === 0 ? '期限なし' : `${expiresDays}日`)
-      .replace(/{expires_days}/g, expiresDays === 0 ? '期限なし' : `${expiresDays}日`);
-    await sendChatworkNotifications(apiToken, roomIds, template, title, reviewUrl, keyword, 'レビュー依頼');
-  } catch (error) {
-    console.error('ChatWork review notification failed:', error);
-  }
-}
-
 
 function buildGenerationDebug(params: {
   outline?: ArticleOutline | null;
