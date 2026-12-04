@@ -7,8 +7,38 @@ import { articleReviewService } from '../../services/articleReviewService';
 import type { ReviewArticlePayload } from '../../types';
 import { normalizeMarkdownForPreview } from '../../shared/previewMarkdown';
 
+const PENDING_HIGHLIGHT = 'pending-comment';
+type SelectionOffsets = { start: number; end: number; text: string };
+
+/** 選択範囲を本文先頭からの文字位置に変換する（黄色・緑のマーカーが付け直されても位置がずれない） */
+function toOffsets(root: HTMLElement, selected: Range): SelectionOffsets {
+  const range = document.createRange();
+  range.selectNodeContents(root);
+  // 本文の外までドラッグされた場合は、本文の範囲に収める
+  if (selected.compareBoundaryPoints(Range.START_TO_START, range) > 0) range.setStart(selected.startContainer, selected.startOffset);
+  if (selected.compareBoundaryPoints(Range.END_TO_END, range) < 0) range.setEnd(selected.endContainer, selected.endOffset);
+  const before = document.createRange();
+  before.selectNodeContents(root);
+  before.setEnd(range.startContainer, range.startOffset);
+  const start = before.toString().length; const text = range.toString();
+  return { start, end: start + text.length, text };
+}
+
+/** 文字位置から選択範囲を復元する。本文が変わって文が一致しないときは null */
+function toRange(root: HTMLElement, { start, end, text }: SelectionOffsets): Range | null {
+  const range = document.createRange(); const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let position = 0; let started = false; let node: Node | null;
+  while ((node = walker.nextNode())) {
+    const length = node.nodeValue?.length ?? 0;
+    if (!started && start < position + length) { range.setStart(node, start - position); started = true; }
+    if (started && end <= position + length) { range.setEnd(node, end - position); return range.toString() === text ? range : null; }
+    position += length;
+  }
+  return null;
+}
+
 export function ReviewPage({ token }: { token: string }) {
-  const [review, setReview] = useState<ReviewArticlePayload | null>(null); const [name, setName] = useState(() => localStorage.getItem(`reviewer:${token}`) || ''); const [comment, setComment] = useState(''); const [selection, setSelection] = useState(''); const [mode, setMode] = useState<'preview'|'edit'>('preview'); const [error, setError] = useState(''); const [busy, setBusy] = useState(false); const [editingCommentId, setEditingCommentId] = useState<string | null>(null); const [editingCommentBody, setEditingCommentBody] = useState(''); const contentRef = useRef<HTMLDivElement>(null);
+  const [review, setReview] = useState<ReviewArticlePayload | null>(null); const [name, setName] = useState(() => localStorage.getItem(`reviewer:${token}`) || ''); const [comment, setComment] = useState(''); const [selection, setSelection] = useState(''); const [selectionOffsets, setSelectionOffsets] = useState<SelectionOffsets | null>(null); const [mode, setMode] = useState<'preview'|'edit'>('preview'); const [error, setError] = useState(''); const [busy, setBusy] = useState(false); const [editingCommentId, setEditingCommentId] = useState<string | null>(null); const [editingCommentBody, setEditingCommentBody] = useState(''); const contentRef = useRef<HTMLDivElement>(null);
   const load = async () => { try { setReview(await articleReviewService.getReview(token)); } catch (e) { setError(e instanceof Error ? e.message : '共有リンクを開けません'); } };
   useEffect(() => { void load(); }, [token]);
   const canComment = review?.permission === 'comment' || review?.permission === 'edit'; const canEdit = review?.permission === 'edit';
@@ -34,7 +64,16 @@ export function ReviewPage({ token }: { token: string }) {
       fragment.append(value.slice(lastIndex)); textNode.replaceWith(fragment); pattern.lastIndex = 0;
     });
   }, [mode, review]);
-  const select = () => { const selected = window.getSelection(); const text = selected?.toString().trim() || ''; if (text && contentRef.current?.contains(selected?.anchorNode || null)) setSelection(text); };
+  // コメント欄にフォーカスが移るとブラウザの選択色は消えるため、入力中の対象箇所を別途色付けする。
+  // マーカーの付け直し（上の effect）でテキストノードが入れ替わるので、その後に範囲を復元する。
+  useEffect(() => {
+    if (!selection || !selectionOffsets || mode !== 'preview' || !contentRef.current || typeof Highlight === 'undefined' || !CSS.highlights) return;
+    const range = toRange(contentRef.current, selectionOffsets);
+    if (!range) return;
+    CSS.highlights.set(PENDING_HIGHLIGHT, new Highlight(range));
+    return () => { CSS.highlights.delete(PENDING_HIGHLIGHT); };
+  }, [selection, selectionOffsets, mode, review]);
+  const select = () => { const selected = window.getSelection(); const text = selected?.toString().trim() || ''; if (selected?.rangeCount && text && contentRef.current?.contains(selected.anchorNode)) { setSelection(text); setSelectionOffsets(toOffsets(contentRef.current, selected.getRangeAt(0))); } };
   const selectAfterTouch = () => { window.setTimeout(select, 0); };
   useEffect(() => { const handleSelectionChange = () => { window.setTimeout(select, 0); }; document.addEventListener('selectionchange', handleSelectionChange); return () => document.removeEventListener('selectionchange', handleSelectionChange); });
   const post = async () => { if (!review || !name.trim() || !selection || !comment.trim()) return; setBusy(true); try { const { comment: created } = await articleReviewService.createComment(token, { field:'content', selectedText:selection, body:comment, authorName:name.trim() }); localStorage.setItem(`reviewer:${token}`, name.trim()); setReview({ ...review, comments:[...review.comments, created] }); setComment(''); setSelection(''); window.getSelection()?.removeAllRanges(); } catch(e) { setError(e instanceof Error ? e.message : 'コメントを保存できません'); } finally { setBusy(false); } };

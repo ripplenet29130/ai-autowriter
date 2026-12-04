@@ -46,6 +46,12 @@ body {
   font-size: 1.1rem;
 }
 
+/* レビュー画面：コメント入力中の対象箇所（投稿済みの黄色・緑と区別する） */
+.article-prose::highlight(pending-comment),
+.article-prose *::highlight(pending-comment) {
+  background-color: #93c5fd;
+}
+
 .article-prose h1 {
   @apply text-3xl font-bold mt-10 mb-6 text-gray-900;
 }
