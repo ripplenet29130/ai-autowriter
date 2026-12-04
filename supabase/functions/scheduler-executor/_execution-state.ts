@@ -600,15 +600,31 @@ export async function markStaleRunningExecutionsFailed(supabase: any): Promise<v
   const reason = `実行が${STALE_RUNNING_EXECUTION_MINUTES}分以上進まなかったため停止扱いにしました。AI応答待ち、Edge Functionのタイムアウト、または外部API停止の可能性があります。`;
 
   try {
-    const { data, error } = await supabase
+    // 新方式のジョブは 12 分の制限をかけない（進まない工程はジョブの側でやり直し・失敗にする）
+    const { data: activeJobs, error: jobsError } = await supabase
+      .from('article_jobs')
+      .select('execution_history_id')
+      .in('status', ['queued', 'running'])
+      .not('execution_history_id', 'is', null);
+    const jobsTableMissing = ['42P01', 'PGRST205'].includes(String(jobsError?.code || ''));
+    if (jobsError && !jobsTableMissing) {
+      console.warn('Failed to load active article jobs; skipping the stale check:', jobsError);
+      return;
+    }
+    const activeHistoryIds = (activeJobs || []).map((job: any) => String(job.execution_history_id));
+
+    let staleQuery = supabase
       .from('execution_history')
       .update({
         status: 'failed',
         error_message: reason,
       })
       .eq('status', 'running')
-      .lt('executed_at', thresholdIso)
-      .select('id');
+      .lt('executed_at', thresholdIso);
+    if (activeHistoryIds.length > 0) {
+      staleQuery = staleQuery.not('id', 'in', `(${activeHistoryIds.join(',')})`);
+    }
+    const { data, error } = await staleQuery.select('id');
 
     if (error) {
       console.warn('Failed to mark stale running executions:', error);

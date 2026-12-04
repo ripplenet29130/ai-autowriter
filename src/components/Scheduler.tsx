@@ -1372,7 +1372,7 @@ export const Scheduler: React.FC = () => {
                 <option value="v2">新方式・テスト中（広く調べてから、記事全体を1回で書き切る）</option>
               </select>
               <p className="mt-2 text-xs leading-relaxed text-gray-500">
-                新方式は、上位記事の中身・Q&A サイトの悩み・公式情報を広く調べ、その材料で記事全体を1回で書き切ります。そのあと事実を Web 検索で確かめ、間違いを直します（標準: 調査・執筆・修正は Gemini、ファクトチェックは ChatGPT。AI 設定の「役割ごとの AI」で変えられます）。1回の実行には時間の上限があるため、調査・執筆・ファクトチェック・修正は別々の実行に分けて順番に進めます。1本あたり6〜7分かかり、テスト中は常に下書きで投稿します。Gemini の設定が必要です。
+                新方式は、上位記事の中身・Q&A サイトの悩み・公式情報を広く調べ、その材料で記事全体を1回で書き切ります。そのあと事実を Web 検索で確かめ、間違いを直します（標準: 調査・執筆・修正は Gemini、ファクトチェックは ChatGPT。AI 設定の「役割ごとの AI」で変えられます）。1回の実行には時間の上限があるため、調査・執筆・ファクトチェック・修正は別々の実行に分けて順番に進めます。1本あたり6〜7分かかります。「公開」を選んでいても、重大な誤りが残った記事や、確認を最後までできなかった記事は下書きで投稿します。Gemini の設定が必要です。
               </p>
             </div>
 
@@ -1655,7 +1655,8 @@ export const Scheduler: React.FC = () => {
               const runningMinutes = history.executed_at
                 ? (Date.now() - new Date(history.executed_at).getTime()) / 60000
                 : 0;
-              const isStaleRunning = isRunning && runningMinutes >= 12;
+              // 新方式は別のジョブで進むため、12 分の制限をかけない
+              const isStaleRunning = isRunning && debug?.current_stage !== 'handed_off_to_v2' && runningMinutes >= 12;
               return (
                 <div
                   key={history.id}

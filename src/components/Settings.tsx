@@ -40,14 +40,14 @@ const baseTabs: Array<{
   {
     id: 'notifications',
     label: '通知設定',
-    description: '予約投稿のChatWork通知',
+    description: '失敗通知と詳細レポート',
     requirement: '任意',
     icon: Bell,
   },
   {
     id: 'fact-check',
     label: 'ファクトチェック設定',
-    description: 'Perplexityによる事実確認',
+    description: '今の方式・手動作成の事実確認',
     requirement: '任意',
     icon: ShieldCheck,
   },

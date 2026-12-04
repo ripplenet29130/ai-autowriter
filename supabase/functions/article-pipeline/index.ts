@@ -298,10 +298,10 @@ async function finalizeJob(supabase: any, job: any, state: JobState, settings: J
   if (critical > 0) draftReasons.push(`誤り（確信度 70% 以上）が ${critical} 件残っています`);
   if (hasCorrectionArtifacts(finalContent)) draftReasons.push('本文に修正用の文言（「（修正: 」など）が残っています');
   if (!state.factCheck || state.factCheck.error) draftReasons.push(`ファクトチェックが失敗しました${state.factCheck?.error ? `（${state.factCheck.error.slice(0, 120)}）` : ''}`);
+  if ((state.factCheck?.skippedSearchClaims || 0) > 0) draftReasons.push(`検索で確かめられなかった主張が ${state.factCheck?.skippedSearchClaims} 件あります`);
   if (unverified >= 5) warnings.push(`確認できなかった主張が ${unverified} 件あります`);
-  // テスト期間中は常に下書き（環境変数 ARTICLE_PIPELINE_ALLOW_PUBLISH=true のときだけ公開できる）
-  const publishAllowed = Deno.env.get('ARTICLE_PIPELINE_ALLOW_PUBLISH') === 'true';
-  const postStatus = settings.postStatus === 'publish' && publishAllowed && draftReasons.length === 0 ? 'publish' : 'draft';
+  // 予約投稿の設定に従う。問題が残る記事は「公開」でも下書きにする
+  const postStatus = settings.postStatus === 'publish' && draftReasons.length === 0 ? 'publish' : 'draft';
 
   // 出典は本文に載せるかどうかに関わらず作り、ジョブ結果（管理画面）に残す
   // 2026-11-13 本文には載せないのを基本にした（スケジュールで ON にしたときだけ載せる）

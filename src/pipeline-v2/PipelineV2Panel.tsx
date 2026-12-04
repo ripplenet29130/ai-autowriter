@@ -165,7 +165,7 @@ export const PipelineV2Panel: React.FC = () => {
     <div className="space-y-6">
       <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 text-sm text-amber-900">
         記事作成を工程ごと（調査 → 企画 → 執筆 → 文字数の調整 → 批評 → 書き直し → ファクトチェック → 修正 → 投稿）に分けて実行する新方式のテストです。
-        1 本あたり 4〜8 分かかります。テスト期間中、WordPress へは常に下書きで投稿します。
+        1 本あたり 4〜8 分かかります。この画面から作った記事は、WordPress へ常に下書きで投稿します。
       </div>
 
       <form onSubmit={createJob} className="bg-white border border-gray-200 rounded-lg p-5 space-y-4">

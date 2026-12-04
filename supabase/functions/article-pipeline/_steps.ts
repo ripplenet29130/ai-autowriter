@@ -114,7 +114,7 @@ export interface JobSettings {
   qualityMode: 'high' | 'standard';
   customInstructions: string;
   appendReferences: boolean;
-  // テスト期間中は常に下書き（仕様書 6 章）。本番運用に切り替えるときだけ publish を使う
+  // 予約投稿の「公開／下書き」の設定
   postStatus: 'draft' | 'publish';
   // oneshot = 広い調査＋1 回で書き切る（標準）、steps = 工程を分けて批評・書き直しを重ねる
   writingStyle: 'oneshot' | 'steps';

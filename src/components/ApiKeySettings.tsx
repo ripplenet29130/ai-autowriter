@@ -4,6 +4,15 @@ import { Check, ExternalLink } from 'lucide-react';
 import { supabase } from '../services/supabaseClient';
 import { apiKeyManager } from '../services/apiKeyManager';
 import { getCurrentUserId, getOwnershipInsertFields } from '../services/accountScope';
+import { useAuthStore } from '../store/useAuthStore';
+
+type ReportNotifyMode = 'off' | 'anomaly' | 'every';
+
+const REPORT_NOTIFY_MODES: Array<{ value: ReportNotifyMode; label: string }> = [
+  { value: 'off', label: '通知しない' },
+  { value: 'anomaly', label: '異常時だけ通知する' },
+  { value: 'every', label: '毎回通知する' },
+];
 
 const normalizeChatworkRoomIds = (value: string): string[] => Array.from(new Set(
   String(value || '')
@@ -21,6 +30,8 @@ type ApiKeySettingsState = {
   chatworkApiToken: string;
   chatworkRoomId: string;
   chatworkRoomName: string;
+  reportRoomId: string;
+  reportNotifyMode: ReportNotifyMode;
 };
 
 const useApiKeySettings = () => {
@@ -29,7 +40,11 @@ const useApiKeySettings = () => {
     chatworkApiToken: '',
     chatworkRoomId: '',
     chatworkRoomName: '',
+    reportRoomId: '',
+    reportNotifyMode: 'anomaly',
   });
+  // 読み込めないうちに保存すると、保存済みの値を初期値で上書きしてしまう
+  const [loaded, setLoaded] = useState(false);
   const [saved, setSaved] = useState(false);
 
   useEffect(() => {
@@ -43,7 +58,7 @@ const useApiKeySettings = () => {
       const userId = getCurrentUserId();
       if (!userId) return;
 
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from('app_settings')
         .select('key,value')
         .eq('user_id', userId)
@@ -52,7 +67,15 @@ const useApiKeySettings = () => {
           'chatwork_api_token',
           'chatwork_room_id',
           'chatwork_room_name',
+          'fact_check_alert_chatwork_room_id',
+          'fact_check_notify_mode',
         ]);
+
+      if (error) {
+        console.error('Failed to load notification settings:', error);
+        toast.error('設定を読み込めませんでした。画面を開き直してください');
+        return;
+      }
 
       const map = new Map<string, string>();
       (data || []).forEach((setting) => {
@@ -64,7 +87,11 @@ const useApiKeySettings = () => {
         chatworkApiToken: map.get('chatwork_api_token') || prev.chatworkApiToken,
         chatworkRoomId: map.get('chatwork_room_id') || prev.chatworkRoomId,
         chatworkRoomName: map.get('chatwork_room_name') || prev.chatworkRoomName,
+        reportRoomId: map.get('fact_check_alert_chatwork_room_id') || prev.reportRoomId,
+        reportNotifyMode: REPORT_NOTIFY_MODES.find((mode) => mode.value === map.get('fact_check_notify_mode'))?.value
+          || prev.reportNotifyMode,
       }));
+      setLoaded(true);
 
       const accountSerpKey = map.get('serpapi_key');
       if (accountSerpKey) {
@@ -115,6 +142,20 @@ const useApiKeySettings = () => {
             description: 'Display name for ChatWork scheduled post failure notification rooms',
           }
         : null,
+      values.reportRoomId !== undefined
+        ? {
+            key: 'fact_check_alert_chatwork_room_id',
+            value: normalizeChatworkRoomIds(values.reportRoomId).join(','),
+            description: 'ChatWork room IDs for fact-check alerts',
+          }
+        : null,
+      values.reportNotifyMode !== undefined
+        ? {
+            key: 'fact_check_notify_mode',
+            value: values.reportNotifyMode,
+            description: 'Fact-check ChatWork notification mode',
+          }
+        : null,
     ].filter((setting): setting is { key: string; value: string; description: string } =>
       Boolean(setting)
     );
@@ -152,6 +193,7 @@ const useApiKeySettings = () => {
     settings,
     updateSettings,
     saved,
+    loaded,
     saveSettings,
   };
 };
@@ -225,13 +267,14 @@ export const SearchApiSettings: React.FC = () => {
 };
 
 export const ChatWorkNotificationSettings: React.FC = () => {
-  const { settings, updateSettings, saved, saveSettings } = useApiKeySettings();
+  const { settings, updateSettings, saved, loaded, saveSettings } = useApiKeySettings();
+  const factCheckAllowed = useAuthStore((state) => state.account?.feature_flags?.fact_check !== false);
 
   return (
     <div className="space-y-5">
       <div className="flex items-center gap-2">
         <span className="rounded-full bg-gray-100 px-2.5 py-1 text-xs font-semibold text-gray-600">任意</span>
-        <h3 className="text-base font-semibold text-gray-900">予約投稿の失敗通知設定</h3>
+        <h3 className="text-base font-semibold text-gray-900">予約投稿の通知設定</h3>
       </div>
 
       <div className="space-y-4 rounded-lg border border-gray-200 bg-white p-4">
@@ -239,7 +282,7 @@ export const ChatWorkNotificationSettings: React.FC = () => {
           <div>
             <h4 className="font-semibold text-gray-900">ChatWork通知設定</h4>
             <p className="mt-1 text-sm text-gray-600">
-              WordPressへの投稿失敗や予約実行エラーをChatWorkへ通知する場合だけ設定します。レビュー共有の通知先は、各スケジュールで設定します。
+              投稿の失敗や予約実行エラー、記事の詳細レポートをChatWorkで受け取る場合に設定します。担当者へのレビュー通知の宛先は、各予約投稿で設定します。
             </p>
           </div>
           <a
@@ -294,14 +337,59 @@ export const ChatWorkNotificationSettings: React.FC = () => {
 
       </div>
 
+      {factCheckAllowed && (
+        <div className="space-y-4 rounded-lg border border-gray-200 bg-white p-4">
+          <div>
+            <h4 className="font-semibold text-gray-900">詳細レポート（社内向け）</h4>
+            <p className="mt-1 text-sm text-gray-600">
+              ファクトチェックの結果・文字数・使ったAI・推定費用などを送ります。担当者へのレビュー通知とは別に送ります。
+            </p>
+          </div>
+
+          <label className="block">
+            <span className="mb-1 block text-sm font-medium text-gray-700">詳細レポートの通知先ルームID</span>
+            <input
+              type="text"
+              value={settings.reportRoomId}
+              onChange={(event) => updateSettings({ reportRoomId: event.target.value })}
+              placeholder="例: https://www.chatwork.com/#!rid123456789"
+              className="input-field w-full"
+            />
+            <span className="mt-1 block text-xs text-gray-500">
+              ルームURLまたはルームIDを入力できます（複数はカンマ区切り）。空欄の場合は、上のエラー通知先ルームへ送ります。
+            </span>
+          </label>
+
+          <fieldset className="space-y-2">
+            <legend className="text-sm font-medium text-gray-700">詳細レポートを送るとき</legend>
+            {REPORT_NOTIFY_MODES.map((mode) => (
+              <label key={mode.value} className="flex items-center gap-2 text-sm text-gray-700">
+                <input
+                  type="radio"
+                  name="report_notify_mode"
+                  checked={settings.reportNotifyMode === mode.value}
+                  onChange={() => updateSettings({ reportNotifyMode: mode.value })}
+                  className="h-4 w-4 text-blue-600"
+                />
+                <span>{mode.label}</span>
+              </label>
+            ))}
+          </fieldset>
+        </div>
+      )}
+
       <button
         type="button"
         onClick={() => saveSettings({
           chatworkApiToken: settings.chatworkApiToken,
           chatworkRoomId: settings.chatworkRoomId,
           chatworkRoomName: settings.chatworkRoomName,
+          ...(factCheckAllowed
+            ? { reportRoomId: settings.reportRoomId, reportNotifyMode: settings.reportNotifyMode }
+            : {}),
         })}
-        className="btn-primary inline-flex items-center gap-2"
+        disabled={!loaded}
+        className="btn-primary inline-flex items-center gap-2 disabled:opacity-50"
       >
         <Check className="h-4 w-4" />
         保存

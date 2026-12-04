@@ -7,8 +7,6 @@ import { getCurrentUserId, getOwnershipInsertFields } from '../services/accountS
 type SettingsState = {
   enabled: boolean;
   autoFixEnabled: boolean;
-  alertChatworkRoomId: string;
-  notifyMode: 'off' | 'anomaly' | 'every';
 };
 
 // 旧 Perplexity 方式でブラウザに保存していた設定（APIキーを含む）。今は使わないので削除する
@@ -22,8 +20,6 @@ export const FactCheckSettings: React.FC = () => {
   const [settings, setSettings] = useState<SettingsState>({
     enabled: true,
     autoFixEnabled: false,
-    alertChatworkRoomId: '',
-    notifyMode: 'anomaly',
   });
   const [loading, setLoading] = useState(false);
   const [initialLoading, setInitialLoading] = useState(true);
@@ -69,8 +65,6 @@ export const FactCheckSettings: React.FC = () => {
         .in('key', [
           'fact_check_enabled',
           'fact_check_auto_fix_enabled',
-          'fact_check_alert_chatwork_room_id',
-          'fact_check_notify_mode',
         ]);
 
       if (globalError) {
@@ -85,10 +79,6 @@ export const FactCheckSettings: React.FC = () => {
       setSettings({
         enabled: userSettings ? userSettings.enabled !== false : parseBoolean(map.get('fact_check_enabled'), true),
         autoFixEnabled: Boolean(userSettings?.auto_fix_enabled ?? parseBoolean(map.get('fact_check_auto_fix_enabled'))),
-        alertChatworkRoomId: map.get('fact_check_alert_chatwork_room_id') ?? '',
-        notifyMode: ['off', 'anomaly', 'every'].includes(String(map.get('fact_check_notify_mode')))
-          ? map.get('fact_check_notify_mode') as SettingsState['notifyMode']
-          : 'anomaly',
       });
     } catch (error) {
       console.error('Failed to load fact check settings:', error);
@@ -137,16 +127,6 @@ export const FactCheckSettings: React.FC = () => {
           value: String(settings.autoFixEnabled),
           description: 'Enable fact-check auto-fix',
         },
-        {
-          key: 'fact_check_alert_chatwork_room_id',
-          value: settings.alertChatworkRoomId.trim(),
-          description: 'ChatWork room IDs for fact-check alerts',
-        },
-        {
-          key: 'fact_check_notify_mode',
-          value: settings.notifyMode,
-          description: 'Fact-check ChatWork notification mode',
-        },
       ];
 
       for (const item of globalSettingsToSave) {
@@ -189,6 +169,9 @@ export const FactCheckSettings: React.FC = () => {
             <p className="mt-1 text-sm text-gray-600">
               Gemini の Google 検索で記事の事実を確認します。AI設定の Gemini APIキーを使うため、別のキーは不要です。
             </p>
+            <p className="mt-1 text-sm text-gray-600">
+              今の方式の予約投稿と、記事一覧・手動作成の画面で使う設定です。新方式の予約投稿では、この設定に関係なくファクトチェックを常に実行し、誤りがあれば自動修正します。
+            </p>
           </div>
         </div>
       </div>
@@ -214,63 +197,6 @@ export const FactCheckSettings: React.FC = () => {
         />
       </label>
 
-      <div className="space-y-3 border-t border-gray-200 pt-4">
-        <div>
-          <h4 className="text-sm font-semibold text-gray-900">ChatWork通知</h4>
-          <p className="mt-1 text-sm text-gray-600">
-            ファクトチェックで重大な不整合やエラーが出た場合の通知先を設定します。
-          </p>
-        </div>
-
-        <label className="block">
-          <span className="mb-1 block text-sm font-medium text-gray-700">通知先ルームID</span>
-          <input
-            type="text"
-            value={settings.alertChatworkRoomId}
-            onChange={(e) => setSettings({ ...settings, alertChatworkRoomId: e.target.value })}
-            placeholder="例: 123456789"
-            className="input-field w-full"
-          />
-          <span className="mt-1 block text-xs text-gray-500">
-            複数のルームへ送る場合はカンマで区切ってください。未入力の場合は通知設定のルームIDを使います。
-          </span>
-        </label>
-
-        <div className="space-y-2">
-          <p className="text-xs font-medium text-gray-600">通知モード</p>
-          <label className="flex items-center gap-2 text-sm text-gray-700">
-            <input
-              type="radio"
-              name="fact_check_notify_mode"
-              checked={settings.notifyMode === 'off'}
-              onChange={() => setSettings({ ...settings, notifyMode: 'off' })}
-              className="h-4 w-4 text-blue-600"
-            />
-            <span>通知しない</span>
-          </label>
-          <label className="flex items-center gap-2 text-sm text-gray-700">
-            <input
-              type="radio"
-              name="fact_check_notify_mode"
-              checked={settings.notifyMode === 'anomaly'}
-              onChange={() => setSettings({ ...settings, notifyMode: 'anomaly' })}
-              className="h-4 w-4 text-blue-600"
-            />
-            <span>異常時だけ通知する</span>
-          </label>
-          <label className="flex items-center gap-2 text-sm text-gray-700">
-            <input
-              type="radio"
-              name="fact_check_notify_mode"
-              checked={settings.notifyMode === 'every'}
-              onChange={() => setSettings({ ...settings, notifyMode: 'every' })}
-              className="h-4 w-4 text-blue-600"
-            />
-            <span>毎回、ファクトチェック結果を通知する</span>
-          </label>
-        </div>
-      </div>
-
       <div className="flex items-start gap-3 rounded-lg border border-blue-100 bg-blue-50 p-4">
         <Info className="mt-0.5 h-5 w-5 text-blue-600" />
         <div className="text-sm text-blue-800">
@@ -279,7 +205,7 @@ export const FactCheckSettings: React.FC = () => {
             <li>確認の流れ: AI が確認の必要な主張を選ぶ → 根拠メモと照合 → 根拠メモにない主張だけ Google 検索で確認します。</li>
             <li>自動投稿では、重大な誤りが残った記事・確認を最後までできなかった記事は下書きで保存します。</li>
             <li>自動修正をONにすると、誤り検出後に本文の修正と、修正箇所の再確認まで実行します。</li>
-            <li>ChatWork通知には、通知設定タブのAPIトークンが必要です。</li>
+            <li>結果を ChatWork で受け取る設定は「通知設定」タブにあります。</li>
           </ul>
         </div>
       </div>
